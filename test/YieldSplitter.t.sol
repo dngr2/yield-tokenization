@@ -402,4 +402,229 @@ contract YieldSplitterTest is Test {
         vm.warp(maturity);
         assertTrue(market.isExpired());
     }
+
+    // --------------------------------------------------------------------- //
+    //                     Deep dive (v2): adversarial                       //
+    // --------------------------------------------------------------------- //
+
+    /// @dev Transferring YT to yourself must not double-count or drop yield.
+    function test_TransferToSelfNoDoubleClaim() public {
+        _split(alice, 100e18);
+        _grow(1000); // 1.1
+        uint256 before = market.pendingYield(alice);
+        assertGt(before, 0);
+
+        vm.prank(alice);
+        YT.transfer(alice, 100e18); // self-transfer
+
+        // Exactly the same pending; the second (to==from) checkpoint is a no-op.
+        assertApproxEqAbs(market.pendingYield(alice), before, 1, "self-transfer changed yield");
+        assertEq(YT.balanceOf(alice), 100e18);
+    }
+
+    /// @dev A zero-value YT transfer just checkpoints both sides; no yield moves.
+    function test_TransferZeroYT() public {
+        _split(alice, 100e18);
+        _grow(1000);
+        uint256 a0 = market.pendingYield(alice);
+        vm.prank(alice);
+        YT.transfer(bob, 0);
+        assertApproxEqAbs(market.pendingYield(alice), a0, 1, "alice yield changed on 0 transfer");
+        assertEq(market.pendingYield(bob), 0, "bob got yield from a 0 transfer");
+    }
+
+    /// @dev The classic theft attempt: send YT away, then try to claim from BOTH
+    ///      the old and the new holder. Combined claims must stay within surplus
+    ///      and the receiver must never collect pre-transfer yield.
+    function test_TransferThenDoubleClaimAttempt() public {
+        _split(alice, 100e18);
+        _grow(1000); // 1.1: alice earns ~9.09
+        uint256 aliceEarned = market.pendingYield(alice);
+
+        vm.prank(alice);
+        YT.transfer(bob, 100e18);
+
+        // Bob cannot claim the pre-transfer yield.
+        vm.prank(bob);
+        uint256 bobNet = market.claimYield();
+        assertEq(bobNet, 0, "bob stole pre-transfer yield");
+
+        // Alice still holds her earned yield.
+        vm.prank(alice);
+        uint256 aliceNet = market.claimYield();
+        assertGt(aliceNet, 0);
+        assertApproxEqAbs(aliceNet, aliceEarned * 99 / 100, 1e12, "alice net after 1% fee");
+
+        // Grow again: only bob (current holder) accrues.
+        _grow(1000);
+        assertGt(market.pendingYield(bob), 0, "bob accrues post-transfer");
+        assertApproxEqAbs(market.pendingYield(alice), 0, 1e6, "alice accrues nothing post-transfer");
+    }
+
+    /// @dev Splitting MORE mid-accrual must not retro-inflate the new tokens:
+    ///      the pre-existing balance keeps its accrual, the added balance
+    ///      accrues only from the second split's index.
+    function test_SplitMoreMidAccrualNoInflation() public {
+        _split(alice, 100e18);
+        _grow(1000); // 1.1: first 100 YT earned ~9.09
+        uint256 earnedOnFirst = market.pendingYield(alice);
+        assertGt(earnedOnFirst, 0);
+
+        _split(alice, 100e18); // adds 110 YT at index 1.1 (principal 110)
+        // Immediately after, pending is unchanged (new tokens at current index).
+        assertApproxEqAbs(market.pendingYield(alice), earnedOnFirst, 1e6, "new split inflated past yield");
+
+        _grow(1000); // 1.1 -> 1.21
+        // Now total YT = 210 accrue over this step; combined pending grows,
+        // but never more than the pool surplus.
+        uint256 syHeld = IERC20(address(vault)).balanceOf(address(market));
+        uint256 surplus = syHeld - market.reservedForPrincipal();
+        assertLe(market.pendingYield(alice), surplus + 1e6, "yield from nothing after re-split");
+    }
+
+    /// @dev Over many varied index growths and many small claims, the SUM of all
+    ///      SY paid as yield + fees never exceeds the surplus the SY generated,
+    ///      and PT principal stays fully covered throughout.
+    function test_ClaimSumNeverExceedsYield_ManyGrowths() public {
+        _split(alice, 100e18);
+        _split(bob, 250e18);
+
+        uint256 totalPaid;
+        uint16[8] memory steps = [50, 1, 900, 3, 1500, 7, 200, 40];
+        for (uint256 i = 0; i < steps.length; i++) {
+            _grow(steps[i]);
+            vm.prank(alice);
+            totalPaid += market.claimYield();
+            vm.prank(bob);
+            totalPaid += market.claimYield();
+            // Principal always covered.
+            assertGe(
+                IERC20(address(vault)).balanceOf(address(market)),
+                market.reservedForPrincipal(),
+                "principal under-covered mid-run"
+            );
+        }
+        totalPaid += IERC20(address(vault)).balanceOf(feeRecipient); // + fees
+
+        // Total SY that generated yield = deposited(350) - principal-still-owed.
+        uint256 deposited = 350e18;
+        uint256 stillOwed = market.reservedForPrincipal();
+        uint256 generated = deposited - stillOwed; // surplus ever produced
+        assertLe(totalPaid, generated + 1e6, "paid more yield than the SY generated");
+    }
+
+    /// @dev PT principal must remain fully redeemable no matter how aggressively
+    ///      YT holders drain yield first.
+    function test_PTAlwaysRedeemableAfterAggressiveClaims() public {
+        uint256 pAlice = _split(alice, 100e18);
+        _grow(5000); // +50%
+        vm.prank(alice);
+        market.claimYield(); // drain surplus down to the reserve
+
+        // Alice still holds PT+YT (claim doesn't burn); recombine returns principal.
+        vm.prank(alice);
+        uint256 syOut = market.redeem(pAlice);
+        // Principal 100 underlying at index 1.5 -> ~66.67 SY.
+        assertApproxEqAbs(syOut, (100e18 * WAD) / 1.5e18, 1e12, "principal not fully redeemable");
+    }
+
+    /// @dev redeemPrincipal after maturity pays principal at the frozen index and
+    ///      the leftover YT yields ONLY up-to-maturity yield, nothing extra.
+    function test_RedeemPrincipalThenNoExtraYield() public {
+        _split(alice, 100e18);
+        _grow(1000); // 1.1 pre-maturity
+        uint256 upToMaturity = 100e18 - (100e18 * WAD) / 1.1e18;
+
+        vm.warp(maturity);
+        _freezeAtMaturity(); // freeze at 1.1
+        _grow(9000); // massive post-maturity growth: must be ignored for YT
+
+        // Redeem principal (PT leg).
+        vm.prank(alice);
+        uint256 syOut = market.redeemPrincipal(100e18);
+        assertApproxEqAbs(syOut, (100e18 * WAD) / 1.1e18, 1e12, "principal at frozen index");
+
+        // The YT leg yields only up-to-maturity, regardless of the 90% post-jump.
+        uint256 pend = market.pendingYield(alice);
+        assertApproxEqAbs(pend, upToMaturity, 1e12, "post-maturity yield leaked into YT");
+    }
+
+    /// @dev Maturity-freeze fairness: whoever triggers the freeze, two YT holders
+    ///      share the frozen-index yield strictly in proportion to their YT, and
+    ///      PT stays covered.
+    function test_MaturityFreezeFairness() public {
+        _split(alice, 100e18);
+        _split(bob, 300e18); // bob holds 3x YT
+        _grow(2000); // 1.2 pre-maturity
+
+        vm.warp(maturity + 5 days);
+        _grow(4000); // grows before anyone freezes; bob will trigger the freeze
+        vm.prank(bob);
+        market.claimYield(); // bob's first touch freezes the index
+
+        uint256 pa = market.pendingYield(alice);
+        uint256 bobClaimed = IERC20(address(vault)).balanceOf(bob);
+        // bob already claimed his share; compare alice-pending to bob-claimed(+fee).
+        uint256 bobGross = bobClaimed * 10000 / (10000 - market.feeBps());
+        assertApproxEqAbs(bobGross, pa * 3, 1e13, "freeze yield not proportional to YT");
+
+        // Principal still covered for both PT holders.
+        assertGe(IERC20(address(vault)).balanceOf(address(market)), market.reservedForPrincipal(), "PT under-covered");
+    }
+
+    /// @dev REGRESSION (decreasing-index fail-safe): a transient vault loss must
+    ///      NOT brick the accumulator. Before the fix, `_checkpoint` underflows
+    ///      and every YT balance change (transfer/claim/redeem) reverts, trapping
+    ///      funds. After the fix it clamps to zero: no accrual during the dip,
+    ///      principal stays redeemable, and accrual resumes past the prior peak.
+    function test_DecreasingIndexDoesNotBrickAccumulator() public {
+        uint256 principal = _split(alice, 100e18);
+        _grow(1000); // 1.1
+
+        // Bank alice's yield at the peak via a no-op self-transfer (a checkpoint).
+        vm.prank(alice);
+        YT.transfer(alice, 0);
+        uint256 bankedAtPeak = market.accrued(alice);
+        assertApproxEqAbs(bankedAtPeak, 100e18 - (100e18 * WAD) / 1.1e18, 1e12, "peak banking");
+        assertEq(market.userIndex(alice), 1.1e18, "checkpointed at peak");
+
+        // Vault loss: index drops 1.1 -> 1.05.
+        vault.forceIndex(1.05e18);
+
+        // A transfer must still succeed. Pre-fix this path underflow-reverted,
+        // trapping every holder's funds; post-fix the delta clamps to zero.
+        vm.prank(alice);
+        YT.transfer(bob, 40e18);
+
+        // Banking is untouched by the dip (no yield invented, none lost from store).
+        assertEq(market.accrued(alice), bankedAtPeak, "dip mutated banked yield");
+        assertEq(market.userIndex(alice), 1.1e18, "dip advanced index below peak");
+        assertEq(market.accrued(bob), 0, "bob accrued during a loss");
+        assertEq(market.userIndex(bob), 1.05e18, "receiver starts at current index");
+
+        // pendingYield is clamped down to the (shrunken) surplus during the loss:
+        // it never exceeds what the pool can pay without touching PT backing.
+        uint256 syHeld = IERC20(address(vault)).balanceOf(address(market));
+        uint256 surplus = syHeld - market.reservedForPrincipal();
+        assertLe(market.pendingYield(alice), surplus + 1e6, "claimable exceeds surplus in a loss");
+
+        // Recovery to 1.08 stays below ALICE's peak (1.1): she accrues nothing
+        // new (loss-recovery restores PT backing, it is not YT yield).
+        vault.forceIndex(1.08e18);
+        vm.prank(alice);
+        YT.transfer(alice, 0); // checkpoint alice
+        assertEq(market.accrued(alice), bankedAtPeak, "sub-peak recovery paid alice yield");
+        assertEq(market.userIndex(alice), 1.1e18, "alice peak advanced below prior high");
+
+        // Past alice's prior peak (1.1 -> 1.2): accrual resumes from her peak.
+        vault.forceIndex(1.2e18);
+        vm.prank(alice);
+        YT.transfer(alice, 0);
+        assertGt(market.accrued(alice), bankedAtPeak, "no accrual after a new high");
+
+        // Principal remains redeemable throughout.
+        vm.prank(alice);
+        uint256 syOut = market.redeem(principal - 40e18);
+        assertGt(syOut, 0, "principal trapped after a loss");
+    }
 }

@@ -55,4 +55,10 @@ contract MockYieldVault is ERC20 {
         require(newIndex >= index, "index must not decrease");
         index = newIndex;
     }
+
+    /// @notice Force the index to any value, including a decrease. Test-only:
+    ///         simulates a vault loss to exercise the accumulator's fail-safe.
+    function forceIndex(uint256 newIndex) external {
+        index = newIndex;
+    }
 }

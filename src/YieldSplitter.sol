@@ -247,8 +247,12 @@ contract YieldSplitter is IYieldSplitter, ReentrancyGuard, Ownable {
             userIndex[user] = idx;
             return;
         }
-        if (idx == last) return;
-        // idx >= last by monotonicity, so _recip(last) >= _recip(idx).
+        // Clamp a non-increasing delta to zero (fail-safe). The index is assumed
+        // monotone; on a transient decrease (vault loss) we accrue nothing and
+        // keep `last` at the prior peak, so checkpoints never underflow/brick and
+        // loss-recovery is not paid out as yield (it restores PT backing instead).
+        if (idx <= last) return;
+        // idx > last here, so _recip(last) > _recip(idx).
         uint256 bal = YT.balanceOf(user);
         if (bal > 0) {
             accrued[user] += Math.mulDiv(bal, _recip(last) - _recip(idx), RECIP_DIV);

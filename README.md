@@ -138,6 +138,47 @@ forge fmt --check
 Largest runtime contract: `YieldSplitter`, ~6.2 KB — well under the EIP-170
 24,576-byte limit.
 
+## Deep dive (v2)
+
+A second, adversarial pass focused on the yield accumulator and the conservation
+clamp — the subtle parts. Findings, honestly:
+
+- **No theft / no-yield-from-nothing bug in the monotonic (accruing) path.** YT
+  transfers checkpoint both parties on their *pre-change* balances on every path
+  (transfer / transferFrom / self-transfer / zero-value / mint on split / burn on
+  redeem), so a receiver never collects pre-transfer yield and a sender never
+  double-claims. Every payout is clamped to `syBalance − ceil(totalPT·1e18/index)`
+  and to the live SY balance, so PT principal is always fully redeemable and the
+  market can never pay out more SY than it holds. Verified with expanded unit
+  tests plus the existing fuzz invariants. Confirmed sound.
+
+- **Hardening — decreasing-index fail-safe (one real fix).** The v1 note claimed
+  accrual "clamps to a non-negative delta," but it did not: on an index *decrease*
+  (a vault loss) `_checkpoint` computed `_recip(last) − _recip(idx)` with
+  `idx < last`, which **underflow-reverts**. Because the checkpoint runs inside
+  `YieldToken._update`, a single transient dip would revert *every* balance change
+  — transfers, claims, and even `redeem` — **trapping all funds**. `_checkpoint`
+  now clamps a non-increasing delta to zero and keeps the reference index at the
+  prior peak: no accrual during the dip, loss-recovery restores PT backing rather
+  than paying out as YT yield, and operations never brick. Regression test
+  `test_DecreasingIndexDoesNotBrickAccumulator` panics before the fix, passes
+  after. This does **not** make loss *accounting* in scope — a spike-then-drop can
+  still leave already-claimed yield uncollateralised; a proper haircut mechanism
+  remains out of scope (documented below).
+
+- **Maturity freeze (by design, not a bug).** The lazy freeze lets the first
+  post-maturity toucher set `maturityIndex = indexNow()`, so a YT holder can delay
+  to capture post-maturity yield. Conservation still holds for any frozen value
+  (PT redemption and YT accrual share the same index), and PT holders always
+  redeem ≥ their principal in underlying terms. Documented trade-off, unchanged.
+
+New adversarial coverage: transfer-then-double-claim, self/zero transfers,
+re-split mid-accrual, claim-sum-≤-yield over many varied growths, PT always
+redeemable after aggressive claims, redeemPrincipal + no-extra-yield, and
+maturity-freeze proportionality. Mutation-checked: breaking the checkpoint and
+breaking the conservation clamp each make a test fail. Suite: **32 → 41 tests**,
+all green; largest runtime contract still ~6.3 KB.
+
 ## License
 
 MIT.
